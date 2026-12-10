@@ -1,6 +1,6 @@
 import { INDEX_DOC, isMarkdownPath, MAX_BYTES, MAX_NOTE_BYTES, pathKey, randomId, safeRoomPath, SecureError, type FileEntry, type RoomReplica } from "@vault-rooms/secure";
 import { isScratch, isShareable, normalizeNote, sha, suffixed } from "./roomPaths.js";
-import { reconcileYTextByLines } from "../crdtReconcile.js";
+import { mergeLines, reconcileYTextByLines } from "../crdtReconcile.js";
 
 /**
  * Keeps one room's folder in the vault and the room's shared state in step.
@@ -129,6 +129,11 @@ export interface RoomFolderOptions {
   deviceName: string;
   /** True while an editor is bound to this note. */
   isBound(fileId: string): boolean;
+  /**
+   * Views here with an edit of this file not saved yet (a Kanban board's, for up to 2 seconds) save it now. Written over
+   * meanwhile, Obsidian would merge that edit into the new text by guesswork, and a wrong guess would go out with its save.
+   */
+  saveViews?(vaultPath: string): Promise<void>;
   /** Paths that belong to another room's folder (never this room's). */
   inOtherRoom?(vaultPath: string): boolean;
   /** The folder itself was deleted here: stop syncing it (nothing is deleted for anyone else). */
@@ -193,6 +198,8 @@ const RECENT_EDIT_MS = 10 * 60_000;
  * Obsidian indexes it again. Only the file waits; the shared note here is current all along.
  */
 const NOTE_WRITE_GAP_MS = 1_500;
+/** The text last synced is kept in memory for this many notes, the last synced (see RoomFolder.texts). */
+const KEPT_TEXTS = 50;
 /** A pass with at least this many files to go shows its progress (see RoomHealth.syncing). */
 const SHOWN_PASS = 50;
 
@@ -416,6 +423,10 @@ export class RoomFolder {
   private toKeep = new Map<string, string[]>();
   /** Notes written from the shared state, by file id: when, by performance.now() (see NOTE_WRITE_GAP_MS). */
   private noteWrites = new Map<string, number>();
+  /** The text of a note as last synced here, by file id, for the last KEPT_TEXTS notes synced (see mergeBoth). */
+  private texts = new Map<string, string>();
+  /** Copies kept here of clashes (see keepAside), by pathKey: what they hold as written. */
+  private madeCopies = new Map<string, string>();
   /** Notes whose writing waits for NOTE_WRITE_GAP_MS, and the pass that writes them. */
   private later = new Set<string>();
   private laterTimer: ReturnType<typeof setTimeout> | null = null;
@@ -505,6 +516,7 @@ export class RoomFolder {
     this.unindex(id);
     this.incomplete.delete(id);
     this.noteWrites.delete(id);
+    this.texts.delete(id);
     this.queuedHashes.delete(id);
     if (this.known.delete(id)) {
       this.stateChanged = true;
@@ -1128,6 +1140,7 @@ export class RoomFolder {
     if (here) await this.markLocalOnly(name, content);
     await this.writeCopy(this.vaultPath(name), content);
     this.keptAside.set(pathKey(relative), { hash, name });
+    this.madeCopies.set(pathKey(name), hash);
     this.o.notify(`"${relative}" was changed here and by someone else at the same time. Your version is kept as "${name}"${here ? " on this computer only" : ", which the others get too"}: compare the two, and delete the one you don't need.`);
     return name;
   }
@@ -1492,6 +1505,8 @@ export class RoomFolder {
       this.incomplete.add(id);
       return;
     }
+    // An edit of the note not saved yet here goes to its file first, to meet the shared text as a change made here.
+    if (entry.kind === "md") await this.o.saveViews?.(path);
     const remoteHash = sha(remote);
     const stat = this.o.vault.stat(path);
     if (stat && !(await this.fitsBeforeRead(entry.path, entry.kind === "md", id))) return;
@@ -1539,7 +1554,10 @@ export class RoomFolder {
     // stale, and a change made here would be put over their edit. Decided again on what the note holds now.
     if (entry.kind === "md" && this.sharedHash(id) !== remoteHash) return this.remoteChanged(id);
     const localHash = sha(local);
-    if (localHash === remoteHash) return this.remember(id, entry.path, remoteHash, entry.blob, [], false, content);
+    if (localHash === remoteHash) {
+      if (typeof local === "string") this.keepText(id, local);
+      return this.remember(id, entry.path, remoteHash, entry.blob, [], false, content);
+    }
     // A differing file at a key-waiting note's own name (moved there from where a refused rename left it, see above) is
     // the user's version of it, unless the shared text moved on since the note was queued (someone's edit came in):
     // then, as for any file changed on both sides, theirs wins and the user's version is kept aside.
@@ -1564,9 +1582,40 @@ export class RoomFolder {
       if (this.heldBack.get(id) === localHash) return;
       return this.localChanged(id, entry, local, localHash);
     }
-    // Changed on both sides since the last sync.
+    // Changed on both sides since the last sync (saved here while someone's edit of it was on its way in, say): a note
+    // whose text then is known is merged by lines, else (or when both changed the same line) a copy is kept.
+    if (await this.mergeBoth(id, entry, local, localHash, remote, known)) return;
     await this.keepAside(entry.path, local);
     await this.write(id, entry, remote, remoteHash, localHash, content);
+  }
+
+  /**
+   * A note changed here and by someone else since it was last synced, merged by lines (see mergeLines) when its text then
+   * is known: the merge goes into the shared note and to the file. Returns whether it was merged.
+   */
+  private async mergeBoth(id: string, entry: FileEntry, local: string | Uint8Array, localHash: string, remote: string | Uint8Array, known: Known): Promise<boolean> {
+    const base = this.texts.get(id);
+    if (typeof local !== "string" || typeof remote !== "string" || base === undefined || sha(base) !== known.hash || this.doubtful(id) || !this.o.replica.canWrite()) return false;
+    const merged = mergeLines(base, local, remote);
+    if (merged === null || Buffer.byteLength(merged, "utf8") > MAX_NOTE_BYTES) return false;
+    const replica = this.o.replica;
+    const result = replica.edit(id, (doc) => reconcileYTextByLines(doc.getText("content"), merged, "disk"), true);
+    if (result === "refused") return false;
+    // Goes out once the room's newest key is here (see RoomReplica, unsent edits); a pass looks at the note again then.
+    if (result === "queued") return true;
+    // The file's changes are shared now, as a save taken in is (see localChanged): should the merge not get written yet,
+    // the file only lags behind the shared note, and isn't merged in twice.
+    this.keepText(id, local);
+    this.remember(id, entry.path, localHash);
+    await this.write(id, entry, merged, sha(merged), localHash, replica.syncedKey(id));
+    return true;
+  }
+
+  /** A note's text as synced now (see texts). */
+  private keepText(id: string, text: string): void {
+    this.texts.delete(id);
+    this.texts.set(id, text);
+    if (this.texts.size > KEPT_TEXTS) this.texts.delete(this.texts.keys().next().value!);
   }
 
   /**
@@ -1578,6 +1627,7 @@ export class RoomFolder {
     // note now): left as it is and looked at again next time.
     const wrote = await this.writeShared(entry.path, remote, remoteHash, basedOn, () => this.o.isBound(id));
     if (wrote && entry.kind === "md") this.noteWrites.set(id, performance.now());
+    if (wrote && typeof remote === "string") this.keepText(id, remote);
     // The shared file is there now, not a copy kept here only (that was kept aside first, see keepAside).
     if (wrote) this.dropLocalOnly(entry.path);
     if (wrote) this.remember(id, entry.path, remoteHash, entry.blob, [], false, content);
@@ -1598,7 +1648,9 @@ export class RoomFolder {
     const entry = this.o.replica.entry(id);
     // Whether the others ever had this version is in doubt (see Known.unstored): it counts as a change made here. One
     // only received was theirs.
-    const busy = (this.doubtful(id) && known.unstored !== "received") || (entry !== undefined && Date.now() - this.lastEdit(id, entry) < RECENT_EDIT_MS);
+    // A copy of a clash kept here moments ago isn't worked on for that: untouched, it goes as anything else does.
+    const copy = this.madeCopies.get(pathKey(known.path));
+    const busy = (this.doubtful(id) && known.unstored !== "received") || (entry !== undefined && Date.now() - this.lastEdit(id, entry) < RECENT_EDIT_MS && copy !== known.hash);
     // Forgotten only once the file is dealt with: one that can't be read or trashed now (in use, say) stays tracked, and
     // is tried again, rather than being left behind untracked and shared again as a new file. Nor is one renamed away
     // by a rename not handled yet forgotten: that tracks it under its new name, and the removal is looked at again.
@@ -1618,6 +1670,7 @@ export class RoomFolder {
     if (unchanged) {
       await this.trash(known.path);
       this.forget(id);
+      if (copy !== undefined) this.madeCopies.delete(pathKey(known.path));
       return;
     }
     // Changed here after someone else removed it, or being worked on here: keep it, and share it again as a new file.
@@ -1719,7 +1772,10 @@ export class RoomFolder {
         const entryKey = replica.ownUpdateKey(INDEX_DOC);
         // Remembered only once actually shared (a missing key leaves it to the next pass).
         // With what the shared note holds now: the pass after it needn't read the note again.
-        if (added === "published" && filled === "published") this.remember(id, relative, sha(text), undefined, [entryKey], true, replica.syncedKey(id));
+        if (added === "published" && filled === "published") {
+          this.keepText(id, text);
+          this.remember(id, relative, sha(text), undefined, [entryKey], true, replica.syncedKey(id));
+        }
         else { this.queuedEntries.set(id, relative); this.queuedPaths.set(relative, id); this.queuedHashes.set(id, sha(text)); }
       });
       return;
@@ -1790,6 +1846,7 @@ export class RoomFolder {
       const result = replica.edit(id, (doc) => reconcileYTextByLines(doc.getText("content"), local, "disk"), true);
       if (result === "refused") return this.holdBack(id, entry.path, localHash);
       if (result === "queued") return void this.queuedHashes.set(id, localHash);
+      this.keepText(id, local);
       // With what the shared note holds now (the file's text): the pass its own echo starts needn't read the note again.
       this.remember(id, entry.path, localHash, undefined, [], false, replica.syncedKey(id));
       return;

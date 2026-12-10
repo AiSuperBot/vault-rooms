@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { computeTextDiff, reconcileYTextByLines, reconcileYTextWithDiskText } from "./crdtReconcile.js";
+import { computeTextDiff, mergeLines, reconcileYTextByLines, reconcileYTextWithDiskText } from "./crdtReconcile.js";
 
 /** Reconstructs the target text from a diff's ops, so tests can assert correctness without
  *  depending on any particular (equally-valid) minimal edit script - only that applying the script
@@ -250,5 +250,49 @@ describe("reconcileYTextWithDiskText", () => {
       console.error(`crdtReconcile fuzz test failed with seed ${FIXED_SEED}`);
       throw error;
     }
+  });
+});
+
+describe("mergeLines", () => {
+  const board = (todo: string[], done: string[], head = "---\nkanban-plugin: board\n---\n") => `${head}\n## To do\n\n${todo.join("\n")}\n\n\n## Done\n\n**Complete**\n${done.join("\n")}\n`;
+
+  it("keeps the changes of both to different lines, next to each other too", () => {
+    expect(mergeLines("a\nb\nc\n", "a2\nb\nc\n", "a\nb\nc2\n")).toBe("a2\nb\nc2\n");
+    expect(mergeLines("a\nb\nc\n", "a\nb2\nc\n", "a\nb\nc2\n")).toBe("a\nb2\nc2\n");
+  });
+
+  it("is a clash when both changed the same line otherwise, or one changed a line the other took out", () => {
+    expect(mergeLines("a\nb\n", "a ours\nb\n", "a theirs\nb\n")).toBeNull();
+    expect(mergeLines("a\nb\nc\n", "a\nc\n", "a\nb2\nc\n")).toBeNull();
+  });
+
+  it("takes a change both made once, and either side whole when the other changed nothing", () => {
+    expect(mergeLines("a\nb\n", "a2\nb\n", "a2\nb\n")).toBe("a2\nb\n");
+    expect(mergeLines("a\nb\n", "a\nb\n", "a\nb2\n")).toBe("a\nb2\n");
+    expect(mergeLines("a\nb\n", "a2\nb\n", "a\nb\n")).toBe("a2\nb\n");
+  });
+
+  it("keeps lines both put in at the same place, theirs first, and those of one already among the other's once", () => {
+    expect(mergeLines("a\n", "a\nours\n", "a\ntheirs\n")).toBe("a\ntheirs\nours\n");
+    expect(mergeLines("a\n", "a\nours\n", "a\ntheirs\nours\n")).toBe("a\ntheirs\nours\n");
+    expect(mergeLines("a", "a\nours", "a\ntheirs")).toBe("a\ntheirs\nours");
+  });
+
+  it("merges a card moved on one computer with another card edited on the other", () => {
+    const base = board(["- [ ] task a", "- [ ] task b"], ["- [x] task d"]);
+    const moved = board(["- [ ] task a"], ["- [x] task b", "- [x] task d"]);
+    const edited = board(["- [ ] task a - Ben", "- [ ] task b"], ["- [x] task d"]);
+    expect(mergeLines(base, moved, edited)).toBe(board(["- [ ] task a - Ben"], ["- [x] task b", "- [x] task d"]));
+    // The same card moved here and edited there is a clash.
+    expect(mergeLines(base, moved, board(["- [ ] task a", "- [ ] task b - Ben"], ["- [x] task d"]))).toBeNull();
+  });
+
+  it("takes a board's header written over the same way by both once (Kanban saving a header a plugin wrote)", () => {
+    const plugin = "---\nkanban-plugin: board\nstatus: doing\n---\n";
+    const kanban = "---\n\nkanban-plugin: board\nstatus: doing\n\n---\n";
+    const base = board(["- [ ] task a", "- [ ] task c"], [], plugin);
+    const dana = board(["- [ ] task a", "- [ ] task c - Dana"], [], kanban);
+    const ben = board(["- [ ] task a - Ben", "- [ ] task c"], [], kanban);
+    expect(mergeLines(base, dana, ben)).toBe(board(["- [ ] task a - Ben", "- [ ] task c - Dana"], [], kanban));
   });
 });

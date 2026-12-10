@@ -154,6 +154,76 @@ export function reconcileYTextWithDiskText(ytext: Y.Text, diskText: string, orig
   return true;
 }
 
+/** Base lines [start, end) replaced by `lines` (start === end: `lines` put in before base line `start`). */
+type Hunk = { start: number; end: number; lines: string[] };
+
+/** What `b` changed in `a`, as runs of whole lines (see lcsOps). */
+function lineHunks(a: string[], b: string[]): Hunk[] {
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  const hunks: Hunk[] = [];
+  let line = prefix;
+  let open: Hunk | null = null;
+  for (const op of lcsOps(a.slice(prefix, a.length - suffix), b.slice(prefix, b.length - suffix))) {
+    if (op.op === "equal") {
+      open = null;
+      line++;
+      continue;
+    }
+    if (!open) hunks.push((open = { start: line, end: line, lines: [] }));
+    if (op.op === "delete") open.end = ++line;
+    else open.lines.push(op.text);
+  }
+  return hunks;
+}
+
+/**
+ * Two versions of a note made from the same `base` (a save here, and the shared text that moved on meanwhile) merged by
+ * lines, as saves made at the same moment on two computers are (see RoomReplica, clashing saves): the changes of both go
+ * in, lines both put in at the same place all go in (`theirs` first), and a change both made goes in once. Null when
+ * both changed the same line otherwise, or one changed a line the other took out.
+ */
+export function mergeLines(base: string, ours: string, theirs: string): string | null {
+  if (ours === base || ours === theirs) return theirs;
+  if (theirs === base) return ours;
+  const a = base.split("\n");
+  const mine = lineHunks(a, ours.split("\n"));
+  const others = lineHunks(a, theirs.split("\n"));
+  const out: string[] = [];
+  let at = 0;
+  const take = (hunk: Hunk): void => {
+    for (; at < hunk.start; at++) out.push(a[at]!);
+    for (const line of hunk.lines) out.push(line);
+    at = hunk.end;
+  };
+  for (let i = 0, j = 0; i < mine.length || j < others.length; ) {
+    const m = mine[i];
+    const o = others[j];
+    const same = m && o && m.start === o.start && m.end === o.end;
+    if (same && m.lines.join("\n") === o.lines.join("\n")) {
+      take(o);
+      i++;
+      j++;
+    } else if (same && o.start === o.end) {
+      // Lines one put in that are among those the other put in at the same place (merged in already) go in once.
+      const within = (outer: string[], inner: string[]) => outer.some((_, k) => inner.every((line, n) => outer[k + n] === line));
+      take({ ...o, lines: within(o.lines, m.lines) ? o.lines : within(m.lines, o.lines) ? m.lines : [...o.lines, ...m.lines] });
+      i++;
+      j++;
+    } else if (o && (!m || o.end <= m.start)) {
+      take(o);
+      j++;
+    } else if (m && (!o || m.end <= o.start)) {
+      take(m);
+      i++;
+    } else return null;
+  }
+  for (; at < a.length; at++) out.push(a[at]!);
+  return out.join("\n");
+}
+
 /**
  * Like reconcileYTextWithDiskText, for a whole note saved outside the editor (by another program, or a plugin writing
  * a date). Lines are compared by their text, and each changed line is replaced whole: the new line is put in right

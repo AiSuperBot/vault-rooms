@@ -1044,11 +1044,11 @@ describe("reported file regressions", () => {
     const { s, a, c, link } = await pair({ "Plan.md": "base\n" });
     const [id] = [...a.replica.files().keys()];
     link.cut();
-    await c.vault.writeText("Team/Plan.md", "base\nfrom Cy\n");
+    await c.vault.writeText("Team/Plan.md", "from Cy\n");
     await s.settle();
     // Ana's file was changed while Obsidian was closed, say: a pass finds it changed. Cy's edit arrives while the pass
-    // is still reading the file.
-    a.vault.silently("Team/Plan.md", "base\nfrom Ana\n");
+    // is still reading the file. Both changed the same line.
+    a.vault.silently("Team/Plan.md", "from Ana\n");
     let reading!: () => void;
     const read = new Promise<void>((resolve) => (reading = resolve));
     let release!: () => void;
@@ -1062,14 +1062,42 @@ describe("reported file regressions", () => {
     await read;
     s.net.link(a.node, c.node);
     s.net.pump();
-    expect(a.replica.noteText(id!)).toBe("base\nfrom Cy\n");
+    expect(a.replica.noteText(id!)).toBe("from Cy\n");
     release();
     a.vault.gate = undefined;
     await s.settle();
     // Both versions survive: Cy's in the note, Ana's as a copy next to it, on both computers.
     for (const pc of [a, c]) {
-      expect(pc.vault.text("Team/Plan.md")).toBe("base\nfrom Cy\n");
-      expect([...pc.vault.files.keys()].filter((path) => path.includes("(conflict")).map((path) => pc.vault.text(path))).toEqual(["base\nfrom Ana\n"]);
+      expect(pc.vault.text("Team/Plan.md")).toBe("from Cy\n");
+      expect([...pc.vault.files.keys()].filter((path) => path.includes("(conflict")).map((path) => pc.vault.text(path))).toEqual(["from Ana\n"]);
+    }
+  });
+
+  it("merges a note changed here with someone's edit of other lines that arrives while a pass reads it, without a copy", async () => {
+    const { s, a, c, link } = await pair({ "Plan.md": "base\nmiddle\nend\n" });
+    link.cut();
+    await c.vault.writeText("Team/Plan.md", "base, Cy\nmiddle\nend\n");
+    await s.settle();
+    a.vault.silently("Team/Plan.md", "base\nmiddle\nend, Ana\n");
+    let reading!: () => void;
+    const read = new Promise<void>((resolve) => (reading = resolve));
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => (release = resolve));
+    a.vault.gate = (path) => {
+      if (path !== "Team/Plan.md") return undefined;
+      reading();
+      return slow;
+    };
+    a.folder.retryNow();
+    await read;
+    s.net.link(a.node, c.node);
+    s.net.pump();
+    release();
+    a.vault.gate = undefined;
+    await s.settle();
+    for (const pc of [a, c]) {
+      expect(pc.vault.text("Team/Plan.md")).toBe("base, Cy\nmiddle\nend, Ana\n");
+      expect([...pc.vault.files.keys()].filter((path) => path.includes("(conflict"))).toEqual([]);
     }
   });
 
@@ -3164,16 +3192,73 @@ describe("room folder", () => {
     c.replica.refreshKeys();
     await c.folder.start();
     await s.settle();
-    // Cy's edit reaches Ana's computer; before it is written there, a script changes the file on Ana's.
-    await c.vault.writeText("Team/Plan.md", "base\nfrom Cy\n");
+    // Cy's edit reaches Ana's computer; before it is written there, a script changes the same line on Ana's.
+    await c.vault.writeText("Team/Plan.md", "base, Cy\n");
     await c.folder.settled();
     s.net.pump();
-    await a.vault.writeText("Team/Plan.md", "base\nfrom a script\n");
+    await a.vault.writeText("Team/Plan.md", "base, a script\n");
     await s.settle();
-    expect(text(c.vault, "Team/Plan.md")).toBe("base\nfrom Cy\n");
-    expect(text(a.vault, "Team/Plan.md")).toBe("base\nfrom Cy\n");
+    expect(text(c.vault, "Team/Plan.md")).toBe("base, Cy\n");
+    expect(text(a.vault, "Team/Plan.md")).toBe("base, Cy\n");
     const copy = [...a.vault.files.keys()].find((path) => path.includes("(conflict"));
-    expect(copy && text(a.vault, copy)).toBe("base\nfrom a script\n");
+    expect(copy && text(a.vault, copy)).toBe("base, a script\n");
+    // Cy compares the two and deletes the copy moments later: it goes for everyone, not shared again as Ana's work.
+    await s.settle();
+    expect(c.vault.files.has(copy!)).toBe(true);
+    await c.vault.trash(copy!);
+    await s.settle();
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    await s.settle();
+    for (const pc of [a, c]) expect(pc.vault.files.has(copy!)).toBe(false);
+    expect(a.notices.some((n) => n.includes("deleted by someone else"))).toBe(false);
+  });
+
+  it("still shares again a copy of a clash changed here after someone else deleted it", async () => {
+    const s = setup();
+    const a = s.make(s.ana, "Team");
+    await a.vault.writeText("Team/Plan.md", "base\n");
+    const c = s.make(s.cy, "Team");
+    s.giveKey(a, s.ana);
+    s.giveKey(a, s.cy);
+    a.replica.refreshKeys();
+    await a.folder.start();
+    s.net.link(a.node, c.node);
+    await s.settle();
+    c.replica.refreshKeys();
+    await c.folder.start();
+    await s.settle();
+    await c.vault.writeText("Team/Plan.md", "base, Cy\n");
+    await c.folder.settled();
+    s.net.pump();
+    await a.vault.writeText("Team/Plan.md", "base, a script\n");
+    await s.settle();
+    const copy = [...a.vault.files.keys()].find((path) => path.includes("(conflict"))!;
+    // Ana works in the copy; Cy deletes it meanwhile.
+    await a.vault.writeText(copy, "base, a script, and Ana's notes\n");
+    await s.settle();
+    await c.vault.trash(copy);
+    await s.settle();
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    await s.settle();
+    expect(text(a.vault, copy)).toBe("base, a script, and Ana's notes\n");
+    expect(a.notices.some((n) => n.includes("deleted by someone else"))).toBe(true);
+  }, 15_000);
+
+  it("merges a save of other lines made while someone's edit waits to be written, rather than keep a copy", async () => {
+    const { s, a, c } = await pair({ "Board.md": "## To do\n\n- [ ] task a\n- [ ] task b\n\n## Done\n\n" });
+    // Cy's first edit is written on Ana's computer at once; his next one waits there (see NOTE_WRITE_GAP_MS), and Ana's
+    // board is saved meanwhile, with a card of hers moved.
+    await c.vault.writeText("Team/Board.md", "## To do\n\n- [ ] task a, Cy\n- [ ] task b\n\n## Done\n\n");
+    await s.settle();
+    await c.vault.writeText("Team/Board.md", "## To do\n\n- [ ] task a, Cy again\n- [ ] task b\n\n## Done\n\n");
+    await c.folder.settled();
+    s.net.pump();
+    await a.vault.writeText("Team/Board.md", "## To do\n\n- [ ] task a, Cy\n\n## Done\n\n- [x] task b\n");
+    await s.settle();
+    for (const pc of [a, c]) {
+      expect(text(pc.vault, "Team/Board.md")).toBe("## To do\n\n- [ ] task a, Cy again\n\n## Done\n\n- [x] task b\n");
+      expect([...pc.vault.files.keys()].filter((path) => path.includes("(conflict"))).toEqual([]);
+    }
   });
 
   it("doesn't sync a folder whose last synced state can't be read, and leaves that state alone", async () => {
@@ -4437,18 +4522,36 @@ describe("room folder, retries", () => {
 
   it("keeps one copy of a version it couldn't write over, however often it tries again", async () => {
     const { s, a, c } = await pair({ "Plan.md": "base\n" });
-    // Changed here while Obsidian was closed, and by Cy: Ana's file can't be written while it is open elsewhere.
-    a.vault.silently("Team/Plan.md", "base\nana\n");
+    // The same line changed here while Obsidian was closed, and by Cy: Ana's file can't be written while it is open elsewhere.
+    a.vault.silently("Team/Plan.md", "base, ana\n");
     a.vault.failWrites = (path) => path === "Team/Plan.md";
-    await c.vault.writeText("Team/Plan.md", "base\ncy\n");
+    await c.vault.writeText("Team/Plan.md", "base, cy\n");
     await s.settle();
     await new Promise((resolve) => setTimeout(resolve, 3_500));
     const copies = () => [...a.vault.files.keys()].filter((path) => path.includes("(conflict"));
     expect(copies()).toHaveLength(1);
     a.vault.failWrites = undefined;
-    await until(() => text(a.vault, "Team/Plan.md") === "base\ncy\n");
+    await until(() => text(a.vault, "Team/Plan.md") === "base, cy\n");
     expect(copies()).toHaveLength(1);
-    expect(text(a.vault, copies()[0]!)).toBe("base\nana\n");
+    expect(text(a.vault, copies()[0]!)).toBe("base, ana\n");
+  }, 20_000);
+
+  it("merges a note changed on both sides once, however often writing the merge is tried again", async () => {
+    const { s, a, c } = await pair({ "Plan.md": "base\n" });
+    // Other lines changed here and by Cy: the merge goes out at once, while Ana's file can't be written for a while.
+    a.vault.silently("Team/Plan.md", "base\nana\n");
+    a.vault.failWrites = (path) => path === "Team/Plan.md";
+    await c.vault.writeText("Team/Plan.md", "cy\nbase\n");
+    await s.settle();
+    await new Promise((resolve) => setTimeout(resolve, 3_500));
+    expect(text(c.vault, "Team/Plan.md")).toBe("cy\nbase\nana\n");
+    a.vault.failWrites = undefined;
+    await until(() => text(a.vault, "Team/Plan.md") === "cy\nbase\nana\n");
+    await s.settle();
+    for (const pc of [a, c]) {
+      expect(text(pc.vault, "Team/Plan.md")).toBe("cy\nbase\nana\n");
+      expect([...pc.vault.files.keys()].filter((path) => path.includes("(conflict"))).toEqual([]);
+    }
   }, 20_000);
 
   it("looks again at files held back when asked, and forgets those gone", async () => {

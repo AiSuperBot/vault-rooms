@@ -55,3 +55,8 @@ Some things only real Obsidian and a real network show: the editor, Windows file
 14. **Joining through two addresses.** On a computer with a VPN and the local network, make an invite, and check that the link lists both addresses. Withdraw the invite, then try to join with it: you are told the link was refused. Make a new invite and join: it works.
 
 A name clash that comes back once settled (audit 50, 6) can't be made by hand on Windows: the automatic tests cover it.
+
+### A Kanban board edited by several people at once
+
+15. **Different cards within a second.** Open the same Kanban board on three computers. On each, change a different card within the same second (edit one's text, tick one, drag one to another lane). After a few seconds every computer shows all three changes, the board opens without an error, and no conflict copy appears. Do it once on a board whose header a plugin wrote last (Task Gantt setting its status, say).
+16. **The same card.** On two computers, edit the text of the same card within a second. One text stays on the board, the other is kept as `name (conflict …).md`, which every computer gets. Delete that copy on a third computer: it is gone everywhere within a few seconds, and doesn't come back.

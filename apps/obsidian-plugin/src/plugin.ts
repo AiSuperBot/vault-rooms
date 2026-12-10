@@ -1,5 +1,5 @@
 import { hostname } from "node:os";
-import { getLinkpath, MarkdownView, Notice, normalizePath, Plugin, TAbstractFile, TFile, TFolder, type WorkspaceLeaf } from "obsidian";
+import { getLinkpath, MarkdownView, Notice, normalizePath, Plugin, TAbstractFile, TextFileView, TFile, TFolder, type WorkspaceLeaf } from "obsidian";
 import type { EditorView } from "@codemirror/view";
 import { cleanName, INDEX_DOC, isWithin, MAX_PATH, MAX_SEGMENT, pathKey, randomId, safeRoomPath, type Role, type RoomReplica } from "@vault-rooms/secure";
 import { EditorBinding, type BindTarget } from "./mesh/editorBinding.js";
@@ -652,6 +652,13 @@ export default class VaultRoomsPlugin extends Plugin {
       vault: new ObsidianVault(this.app),
       deviceName: svc.state.devices[svc.me.deviceId]?.name ?? this.defaultDeviceName(),
       isBound: (fileId) => this.editors.isBound(roomId, fileId),
+      saveViews: async (path) => {
+        const saves: Promise<void>[] = [];
+        this.app.workspace.iterateAllLeaves((leaf) => {
+          if (leaf.view instanceof TextFileView && leaf.view.file?.path === path) saves.push(leaf.view.save().catch(() => {}));
+        });
+        await Promise.all(saves);
+      },
       inOtherRoom: (path) => this.roomAt(path) !== roomId,
       folderGone: () => void this.folderGone(roomId),
       heldBackChanged: () => {
