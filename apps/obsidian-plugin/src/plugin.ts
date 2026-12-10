@@ -894,6 +894,10 @@ export default class VaultRoomsPlugin extends Plugin {
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       const view = leaf.view;
       if (!(view instanceof MarkdownView) || !view.file) continue;
+      // Only a tab in editing view: in reading view Obsidian doesn't load a change on disk (a box ticked there, another plugin's
+      // write) into the editor behind it, so that editor can't stand for the note. The file is the note then, as for a closed
+      // one, and the editor is bound again when the tab goes back to editing (a layout change).
+      if (view.getMode() !== "source") continue;
       const cm = (view.editor as unknown as { cm?: EditorView }).cm;
       if (!cm) continue;
       const needsDisk = this.editors.needsBinding(cm) && this.folderFor(view.file.path) !== null;

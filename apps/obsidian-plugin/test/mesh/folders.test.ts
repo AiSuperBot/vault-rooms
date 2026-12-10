@@ -204,6 +204,18 @@ describe("a room's folder on this computer", () => {
   });
 });
 
+describe("the editors a room's notes are bound to", () => {
+  it("are only those of tabs in editing view: a note in reading view is its file, as a closed one is", async () => {
+    const { MarkdownView } = await import("obsidian");
+    const { plugin } = setup("Rooms/Plans", ["Rooms/Plans"]);
+    const tab = (path: string, mode: string) => ({ view: Object.assign(Object.create(MarkdownView.prototype), { file: { path }, getMode: () => mode, editor: { cm: { path } } }) });
+    plugin.app.workspace.getLeavesOfType = () => [tab("Rooms/Plans/editing.md", "source"), tab("Rooms/Plans/reading.md", "preview")];
+    plugin.editors = { needsBinding: () => false };
+    const open = await plugin.collectEditors();
+    expect(open.map((e: { path: string }) => e.path)).toEqual(["Rooms/Plans/editing.md"]);
+  });
+});
+
 describe("whether another plugin may change a file", () => {
   it("follows the room's role: false for a reader, true for an editor, null outside rooms or while the room isn't loaded", () => {
     const { plugin, replica } = setup("Team", ["Team"]);
